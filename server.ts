@@ -16,6 +16,8 @@ import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
   buildReviewRequest,
+  importAnchor,
+  mapReviewComment,
   parseGitHubRemote,
   prListArgs,
   prReviewArgs,
@@ -24,6 +26,7 @@ import {
   summarizeChecks,
   worktreePathFor,
   type PrFilter,
+  type ReviewCommentRow,
 } from "./lib/github";
 
 const execFileAsync = promisify(execFile);
@@ -87,6 +90,19 @@ const reviewSchema = z.object({
 });
 export type Review = z.infer<typeof reviewSchema>;
 
+const discussionCommentSchema = z.object({
+  id: z.number(),
+  path: z.string(),
+  line: z.number().nullable(),
+  side: z.enum(["LEFT", "RIGHT"]),
+  body: z.string(),
+  author: z.string(),
+  createdAt: z.string(),
+  inReplyTo: z.number().nullable(),
+  outdated: z.boolean(),
+});
+export type DiscussionComment = z.infer<typeof discussionCommentSchema>;
+
 const stagedCommentSchema = z.object({
   id: z.string(),
   path: z.string(),
@@ -113,7 +129,21 @@ export const rpcContract = defineRpcContract({
   },
   pr_get: {
     input: z.object({ projectId: z.string(), number: z.number().int().positive() }),
-    output: z.object({ pr: prDetailSchema, files: z.array(prFileSchema) }),
+    output: z.object({
+      pr: prDetailSchema,
+      files: z.array(prFileSchema),
+      discussions: z.array(discussionCommentSchema),
+    }),
+  },
+  pending_review_get: {
+    input: z.object({ projectId: z.string(), number: z.number().int().positive() }),
+    output: z.object({
+      pending: z.object({ reviewId: z.number(), comments: z.number() }).nullable(),
+    }),
+  },
+  review_import_pending: {
+    input: z.object({ projectId: z.string(), number: z.number().int().positive() }),
+    output: z.object({ imported: z.number(), draftDeleted: z.boolean() }),
   },
   review_get: {
     input: z.object({ projectId: z.string(), number: z.number().int().positive() }),
@@ -298,9 +328,9 @@ export default async function plugin(bb: BbPluginApi) {
   async function getPr(
     projectId: string,
     number: number,
-  ): Promise<{ pr: PrDetail; files: PrFile[] }> {
+  ): Promise<{ pr: PrDetail; files: PrFile[]; discussions: DiscussionComment[] }> {
     const repo = await resolveRepo(projectId);
-    const [viewOut, filesOut] = await Promise.all([
+    const [viewOut, filesOut, commentsOut] = await Promise.all([
       run(
         "gh",
         [
@@ -322,9 +352,22 @@ export default async function plugin(bb: BbPluginApi) {
         ],
         repo.path,
       ),
+      run(
+        "gh",
+        [
+          "api",
+          `repos/${repo.owner}/${repo.repo}/pulls/${number}/comments`,
+          "--paginate",
+          "--slurp",
+        ],
+        repo.path,
+      ),
     ]);
     const view = JSON.parse(viewOut) as Record<string, unknown>;
     const pages = JSON.parse(filesOut) as RestPrFile[][];
+    const discussions = (JSON.parse(commentsOut) as ReviewCommentRow[][])
+      .flat()
+      .map(mapReviewComment);
     const files = pages.flat().map((file) => ({
       path: file.filename,
       previousPath: file.previous_filename ?? null,
@@ -354,7 +397,70 @@ export default async function plugin(bb: BbPluginApi) {
       headRefOid: typeof view.headRefOid === "string" ? view.headRefOid : null,
       checks: summarizeChecks(view.statusCheckRollup),
     };
-    return { pr, files };
+    return { pr, files, discussions };
+  }
+
+  // The authenticated GitHub login, resolved once per plugin load.
+  let viewerLoginPromise: Promise<string> | null = null;
+  function viewerLogin(cwd: string): Promise<string> {
+    viewerLoginPromise ??= run("gh", ["api", "user", "--jq", ".login"], cwd)
+      .then((out) => out.trim())
+      .catch((cause) => {
+        viewerLoginPromise = null;
+        throw cause;
+      });
+    return viewerLoginPromise;
+  }
+
+  /** The viewer's PENDING (draft) review on a PR, if GitHub holds one. */
+  async function findPendingReview(
+    repo: Repo,
+    number: number,
+  ): Promise<{ reviewId: number; commitId: string | null } | null> {
+    const [login, reviewsOut] = await Promise.all([
+      viewerLogin(repo.path),
+      run(
+        "gh",
+        [
+          "api",
+          `repos/${repo.owner}/${repo.repo}/pulls/${number}/reviews`,
+          "--paginate",
+          "--slurp",
+        ],
+        repo.path,
+      ),
+    ]);
+    const reviews = (
+      JSON.parse(reviewsOut) as {
+        id: number;
+        state?: string;
+        user?: { login?: string } | null;
+        commit_id?: string;
+      }[][]
+    ).flat();
+    const pending = reviews.find(
+      (review) => review.state === "PENDING" && review.user?.login === login,
+    );
+    if (pending === undefined) return null;
+    return { reviewId: pending.id, commitId: pending.commit_id ?? null };
+  }
+
+  async function pendingReviewComments(
+    repo: Repo,
+    number: number,
+    reviewId: number,
+  ): Promise<ReviewCommentRow[]> {
+    const out = await run(
+      "gh",
+      [
+        "api",
+        `repos/${repo.owner}/${repo.repo}/pulls/${number}/reviews/${reviewId}/comments`,
+        "--paginate",
+        "--slurp",
+      ],
+      repo.path,
+    );
+    return (JSON.parse(out) as ReviewCommentRow[][]).flat();
   }
 
   const reviewKey = (projectId: string, number: number) =>
@@ -467,6 +573,70 @@ export default async function plugin(bb: BbPluginApi) {
     review_get: async ({ projectId, number }) => ({
       review: await getValidReview(projectId, number),
     }),
+    pending_review_get: async ({ projectId, number }) => {
+      const repo = await resolveRepo(projectId);
+      const pending = await findPendingReview(repo, number);
+      if (pending === null) return { pending: null };
+      const comments = await pendingReviewComments(repo, number, pending.reviewId);
+      return { pending: { reviewId: pending.reviewId, comments: comments.length } };
+    },
+    review_import_pending: async ({ projectId, number }) => {
+      const repo = await resolveRepo(projectId);
+      const pending = await findPendingReview(repo, number);
+      if (pending === null) {
+        throw new Error("GitHub holds no pending review of yours on this PR.");
+      }
+      const rows = await pendingReviewComments(repo, number, pending.reviewId);
+      const staged = await readComments(projectId, number);
+      const seen = new Set(
+        staged.map((comment) => `${comment.path}:${comment.side}:${comment.line}:${comment.body}`),
+      );
+      const imported: StagedComment[] = [];
+      for (const row of rows) {
+        const anchor = importAnchor(row);
+        if (anchor === null || row.path === undefined || row.path === "") continue;
+        const body = row.body ?? "";
+        if (body.trim() === "") continue;
+        const key = `${row.path}:${anchor.side}:${anchor.line}:${body}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        imported.push({
+          id: randomUUID().slice(0, 8),
+          path: row.path,
+          line: anchor.line,
+          side: anchor.side,
+          body,
+          commitId: pending.commitId,
+          createdAt: new Date().toISOString(),
+        });
+      }
+      await writeComments(projectId, number, [...staged, ...imported]);
+      // Delete the GitHub draft so submitting from here doesn't collide with
+      // GitHub's one-pending-review-per-user rule. The comments are already
+      // staged locally, so a failed delete loses nothing.
+      let draftDeleted = true;
+      try {
+        await run(
+          "gh",
+          [
+            "api",
+            "--method",
+            "DELETE",
+            `repos/${repo.owner}/${repo.repo}/pulls/${number}/reviews/${pending.reviewId}`,
+          ],
+          repo.path,
+        );
+      } catch (cause) {
+        draftDeleted = false;
+        bb.log.warn(
+          `imported ${imported.length} pending comments but could not delete the GitHub draft: ${String(cause)}`,
+        );
+      }
+      bb.log.info(
+        `imported ${imported.length} pending review comments for ${repo.owner}/${repo.repo}#${number} (draft deleted: ${draftDeleted})`,
+      );
+      return { imported: imported.length, draftDeleted };
+    },
     review_start: ({ projectId, number }) => startReview(projectId, number),
     review_submit: async ({ projectId, number, action, body }) => {
       const staged = await readComments(projectId, number);

@@ -142,6 +142,69 @@ export function buildReviewRequest(
   return request;
 }
 
+/** The subset of a GitHub REST review-comment row this plugin consumes. */
+export interface ReviewCommentRow {
+  id?: number;
+  path?: string;
+  line?: number | null;
+  original_line?: number | null;
+  side?: string | null;
+  body?: string;
+  user?: { login?: string } | null;
+  created_at?: string;
+  in_reply_to_id?: number | null;
+}
+
+export interface DiscussionComment {
+  id: number;
+  path: string;
+  /** Line in the current diff; null when the comment is outdated. */
+  line: number | null;
+  side: "LEFT" | "RIGHT";
+  body: string;
+  author: string;
+  createdAt: string;
+  inReplyTo: number | null;
+  outdated: boolean;
+}
+
+/**
+ * Map a REST review comment (published thread or pending-review draft) to
+ * the plugin's shape. `line: null` means GitHub considers it outdated
+ * against the current head — it renders at file level, not on a line.
+ */
+export function mapReviewComment(row: ReviewCommentRow): DiscussionComment {
+  const line = typeof row.line === "number" ? row.line : null;
+  return {
+    id: row.id ?? 0,
+    path: row.path ?? "",
+    line,
+    side: row.side === "LEFT" ? "LEFT" : "RIGHT",
+    body: row.body ?? "",
+    author: row.user?.login ?? "unknown",
+    createdAt: row.created_at ?? "",
+    inReplyTo: row.in_reply_to_id ?? null,
+    outdated: line === null,
+  };
+}
+
+/**
+ * Where an imported pending-review comment should be staged: the current
+ * line when GitHub still tracks one, else the line it was written against.
+ */
+export function importAnchor(
+  row: ReviewCommentRow,
+): { line: number; side: "LEFT" | "RIGHT" } | null {
+  const line =
+    typeof row.line === "number"
+      ? row.line
+      : typeof row.original_line === "number"
+        ? row.original_line
+        : null;
+  if (line === null || line <= 0) return null;
+  return { line, side: row.side === "LEFT" ? "LEFT" : "RIGHT" };
+}
+
 export interface CheckSummary {
   success: number;
   failure: number;

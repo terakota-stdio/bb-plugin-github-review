@@ -17,6 +17,7 @@ import { PatchDiff, type DiffLineAnnotation } from "@pierre/diffs/react";
 import { toast } from "sonner";
 import type {
   rpcContract,
+  DiscussionComment,
   PrDetail,
   PrFile,
   PrSummary,
@@ -408,6 +409,31 @@ function StagedCommentCard({
   );
 }
 
+/** A published (read-only) review comment from GitHub. */
+function DiscussionCard({ comment }: { comment: DiscussionComment }) {
+  return (
+    <div
+      className={cn(
+        "mx-2 my-1.5 rounded-md border border-border bg-card px-3 py-2 font-sans",
+        comment.inReplyTo !== null && "ml-8",
+      )}
+    >
+      <div className="flex items-baseline gap-2 text-xs text-muted-foreground">
+        <span className="font-medium text-foreground">{comment.author}</span>
+        <span>{relativeTime(comment.createdAt)}</span>
+        {comment.outdated ? (
+          <span className="rounded-sm bg-muted px-1 uppercase tracking-wide">
+            outdated
+          </span>
+        ) : null}
+      </div>
+      <div className="mt-1 text-sm">
+        <Markdown content={comment.body} />
+      </div>
+    </div>
+  );
+}
+
 interface CommentAnchor {
   side: CommentSide;
   line: number;
@@ -425,6 +451,7 @@ function CommentableDiff({
   previousPath,
   status,
   comments,
+  discussions,
   onAdd,
   onUpdate,
   onDelete,
@@ -434,6 +461,7 @@ function CommentableDiff({
   previousPath: string | null;
   status: string;
   comments: StagedComment[];
+  discussions: DiscussionComment[];
   onAdd: (line: number, side: CommentSide, body: string) => Promise<void>;
   onUpdate: (id: string, body: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
@@ -445,9 +473,16 @@ function CommentableDiff({
   );
 
   // One annotation per commented (or editing) line+side; the annotation node
-  // renders that anchor's staged comments and, when active, the editor.
+  // renders that anchor's published threads, staged comments, and editor.
   const annotations = useMemo(() => {
     const anchors = new Map<string, CommentAnchor>();
+    for (const discussion of discussions) {
+      if (discussion.line === null) continue;
+      anchors.set(`${discussion.side}:${discussion.line}`, {
+        side: discussion.side,
+        line: discussion.line,
+      });
+    }
     for (const comment of comments) {
       anchors.set(`${comment.side}:${comment.line}`, {
         side: comment.side,
@@ -462,7 +497,7 @@ function CommentableDiff({
         metadata: anchor,
       }),
     );
-  }, [comments, active]);
+  }, [comments, discussions, active]);
 
   // Pierre allows exactly one gutter utility API: we use renderGutterUtility
   // (the node resolves the hovered line itself on click), so options must NOT
@@ -501,6 +536,12 @@ function CommentableDiff({
       )}
       renderAnnotation={(annotation) => {
         const anchor = annotation.metadata;
+        const anchorDiscussions = discussions
+          .filter(
+            (discussion) =>
+              discussion.side === anchor.side && discussion.line === anchor.line,
+          )
+          .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
         const anchorComments = comments.filter(
           (comment) => comment.side === anchor.side && comment.line === anchor.line,
         );
@@ -508,6 +549,9 @@ function CommentableDiff({
           active !== null && active.side === anchor.side && active.line === anchor.line;
         return (
           <div className="font-sans text-foreground">
+            {anchorDiscussions.map((discussion) => (
+              <DiscussionCard key={discussion.id} comment={discussion} />
+            ))}
             {anchorComments.map((comment) => (
               <StagedCommentCard
                 key={comment.id}
@@ -534,10 +578,19 @@ function CommentableDiff({
   );
 }
 
+/** Split a file path into a truncatable directory part and its basename. */
+function splitPath(path: string): { dir: string; base: string } {
+  const slash = path.lastIndexOf("/");
+  return slash === -1
+    ? { dir: "", base: path }
+    : { dir: path.slice(0, slash + 1), base: path.slice(slash + 1) };
+}
+
 function FileDiffCard({
   file,
   defaultOpen,
   comments,
+  discussions,
   onAdd,
   onUpdate,
   onDelete,
@@ -545,28 +598,50 @@ function FileDiffCard({
   file: PrFile;
   defaultOpen: boolean;
   comments: StagedComment[];
+  discussions: DiscussionComment[];
   onAdd: (path: string, line: number, side: CommentSide, body: string) => Promise<void>;
   onUpdate: (id: string, body: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
 }) {
-  const [open, setOpen] = useState(defaultOpen || comments.length > 0);
+  const [open, setOpen] = useState(
+    defaultOpen || comments.length > 0 || discussions.length > 0,
+  );
+  const [showOutdated, setShowOutdated] = useState(false);
   const tooLarge = file.patch !== null && file.patch.length > MAX_RENDERED_PATCH_BYTES;
+  const { dir, base } = splitPath(file.path);
+  const lineDiscussions = discussions.filter((comment) => !comment.outdated);
+  const outdated = discussions.filter((comment) => comment.outdated);
   return (
-    <div className="overflow-hidden rounded-lg border border-border bg-card">
+    <div className="rounded-lg border border-border bg-card">
       <button
         type="button"
         onClick={() => setOpen((current) => !current)}
         aria-expanded={open}
-        className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-accent/50"
+        className={cn(
+          "sticky top-0 z-10 flex w-full items-center gap-2 rounded-t-lg bg-card px-3 py-2 text-left hover:bg-accent/50",
+          open ? "border-b border-border" : "rounded-b-lg",
+        )}
       >
         <Icon
           name={open ? "ChevronDown" : "ChevronRight"}
           className="size-4 shrink-0 text-muted-foreground"
         />
-        <span className="min-w-0 flex-1 truncate font-mono text-xs">
-          {file.previousPath !== null ? `${file.previousPath} → ` : ""}
-          {file.path}
+        <span
+          className="flex min-w-0 flex-1 font-mono text-xs"
+          title={file.previousPath !== null ? `${file.previousPath} → ${file.path}` : file.path}
+        >
+          {file.previousPath !== null ? (
+            <span className="min-w-0 truncate">{file.previousPath} → </span>
+          ) : null}
+          <span className="min-w-0 truncate text-muted-foreground">{dir}</span>
+          <span className="shrink-0">{base}</span>
         </span>
+        {discussions.length > 0 ? (
+          <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+            <Icon name="MessageSquare" className="size-3.5" />
+            {discussions.length}
+          </span>
+        ) : null}
         {comments.length > 0 ? (
           <span className="shrink-0 rounded-full bg-primary/15 px-1.5 text-xs font-medium text-primary">
             {comments.length}
@@ -579,23 +654,50 @@ function FileDiffCard({
       </button>
       {open ? (
         file.patch === null ? (
-          <p className="border-t border-border px-3 py-2 text-xs text-muted-foreground">
+          <p className="rounded-b-lg px-3 py-2 text-xs text-muted-foreground">
             No text diff for this file (binary or too large). Ask the review agent — it
             has the full checkout.
           </p>
         ) : tooLarge ? (
-          <p className="border-t border-border px-3 py-2 text-xs text-muted-foreground">
+          <p className="rounded-b-lg px-3 py-2 text-xs text-muted-foreground">
             Diff omitted here ({Math.round(file.patch.length / 1024)} KB). Ask the review
             agent — it has the full checkout.
           </p>
         ) : (
-          <div className="border-t border-border">
+          <div className="overflow-hidden rounded-b-lg">
+            {outdated.length > 0 ? (
+              <div className="border-b border-border">
+                <button
+                  type="button"
+                  onClick={() => setShowOutdated((current) => !current)}
+                  aria-expanded={showOutdated}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-muted-foreground hover:bg-accent/50"
+                >
+                  <Icon
+                    name={showOutdated ? "ChevronDown" : "ChevronRight"}
+                    className="size-3.5 shrink-0"
+                  />
+                  {outdated.length} outdated{" "}
+                  {outdated.length === 1 ? "comment" : "comments"} (on earlier
+                  versions of this file)
+                </button>
+                {showOutdated
+                  ? outdated
+                      .slice()
+                      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+                      .map((comment) => (
+                        <DiscussionCard key={comment.id} comment={comment} />
+                      ))
+                  : null}
+              </div>
+            ) : null}
             <CommentableDiff
               patch={file.patch}
               path={file.path}
               previousPath={file.previousPath}
               status={file.status}
               comments={comments}
+              discussions={lineDiscussions}
               onAdd={(line, side, body) => onAdd(file.path, line, side, body)}
               onUpdate={onUpdate}
               onDelete={onDelete}
@@ -880,8 +982,13 @@ function PrDetailView({
   prNumber: number;
 }) {
   const navigate = useBbNavigate();
-  const [data, setData] = useState<{ pr: PrDetail; files: PrFile[] } | null>(null);
+  const [data, setData] = useState<{
+    pr: PrDetail;
+    files: PrFile[];
+    discussions: DiscussionComment[];
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [descriptionOpen, setDescriptionOpen] = useState(false);
 
   // Drop responses that arrive after a newer load (PR switch or refetch).
   const epochRef = useRef(0);
@@ -961,6 +1068,54 @@ function PrDetailView({
     [rpc, projectId, prNumber, loadComments],
   );
 
+  // GitHub-side pending (draft) review: offer to move it into staged comments.
+  const [pending, setPending] = useState<{ reviewId: number; comments: number } | null>(
+    null,
+  );
+  const [importing, setImporting] = useState(false);
+  useEffect(() => {
+    setPending(null);
+    let cancelled = false;
+    rpc.call("pending_review_get", { projectId, number: prNumber }).then(
+      ({ pending: next }) => {
+        if (!cancelled) setPending(next);
+      },
+      () => {}, // detection is best-effort; the submit error still explains a collision
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [rpc, projectId, prNumber]);
+
+  const importPending = async () => {
+    setImporting(true);
+    try {
+      const { imported, draftDeleted } = await rpc.call("review_import_pending", {
+        projectId,
+        number: prNumber,
+      });
+      toast.success(
+        `Imported ${imported} line ${imported === 1 ? "comment" : "comments"}${
+          draftDeleted ? "" : " — the GitHub draft could not be deleted"
+        }`,
+      );
+      setPending(null);
+      loadComments();
+    } catch (cause) {
+      toast.error(errorMessage(cause));
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const discussionsByPath = useMemo(() => {
+    const map = new Map<string, DiscussionComment[]>();
+    for (const comment of data?.discussions ?? []) {
+      map.set(comment.path, [...(map.get(comment.path) ?? []), comment]);
+    }
+    return map;
+  }, [data?.discussions]);
+
   const back = () => navigate.toPluginPanel(PANEL_PATH, { subPath: "" });
 
   return (
@@ -1024,8 +1179,55 @@ function PrDetailView({
               </div>
 
               {data.pr.body.trim() !== "" ? (
-                <div className="mt-4 rounded-lg border border-border bg-card px-4 py-3">
-                  <Markdown content={data.pr.body} />
+                <div className="mt-4 overflow-hidden rounded-lg border border-border bg-card">
+                  <button
+                    type="button"
+                    onClick={() => setDescriptionOpen((current) => !current)}
+                    aria-expanded={descriptionOpen}
+                    className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-accent/50"
+                  >
+                    <Icon
+                      name={descriptionOpen ? "ChevronDown" : "ChevronRight"}
+                      className="size-4 shrink-0 text-muted-foreground"
+                    />
+                    <span className="text-xs font-medium text-muted-foreground">
+                      Description
+                    </span>
+                  </button>
+                  {descriptionOpen ? (
+                    <div className="border-t border-border px-4 py-3">
+                      <Markdown content={data.pr.body} />
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {pending !== null ? (
+                <div className="mt-4 flex items-center gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-sm">
+                  <Icon name="Info" className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span className="min-w-0 flex-1">
+                    {pending.comments > 0
+                      ? `GitHub holds a pending review of yours with ${pending.comments} line ${pending.comments === 1 ? "comment" : "comments"}. Import moves it into staged comments here and discards the GitHub draft.`
+                      : "GitHub holds an empty pending review draft of yours — it will block submitting from here until discarded."}
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="shrink-0"
+                    onClick={() => void importPending()}
+                    disabled={importing}
+                  >
+                    {importing ? (
+                      <>
+                        <Icon name="Loading" className="size-4 animate-spin" />
+                        Importing…
+                      </>
+                    ) : pending.comments > 0 ? (
+                      "Import"
+                    ) : (
+                      "Discard draft"
+                    )}
+                  </Button>
                 </div>
               ) : null}
 
@@ -1039,6 +1241,7 @@ function PrDetailView({
                     file={file}
                     defaultOpen={index < 15}
                     comments={staged.filter((comment) => comment.path === file.path)}
+                    discussions={discussionsByPath.get(file.path) ?? []}
                     onAdd={addComment}
                     onUpdate={updateComment}
                     onDelete={deleteComment}

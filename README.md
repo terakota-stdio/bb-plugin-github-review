@@ -30,6 +30,13 @@ CLI.
   they were written against, so a PR update in between marks them outdated
   instead of misplacing them.
 
+- **Existing discussion** — published inline review threads (yours and other
+  reviewers') render read-only on their diff lines, with author and time;
+  comments GitHub marks outdated are collected in a per-file strip. If GitHub
+  holds a pending (draft) review of yours, a banner offers to import its line
+  comments into the staged set and discard the GitHub draft — avoiding
+  GitHub's one-pending-review-per-user conflict at submit time.
+
 Re-opening a PR reconnects to its existing workspace and thread; if the
 thread was deleted or the worktree removed, starting again recreates them.
 

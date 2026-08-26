@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   buildReviewRequest,
+  importAnchor,
+  mapReviewComment,
   parseGitHubRemote,
   prListArgs,
   prReviewArgs,
@@ -158,6 +160,56 @@ describe("summarizeChecks", () => {
       pending: 0,
       total: 0,
     });
+  });
+});
+
+describe("mapReviewComment", () => {
+  it("maps a live thread comment onto its current line", () => {
+    expect(
+      mapReviewComment({
+        id: 7,
+        path: "src/a.ts",
+        line: 12,
+        side: "LEFT",
+        body: "why?",
+        user: { login: "octocat" },
+        created_at: "2026-08-01T00:00:00Z",
+        in_reply_to_id: 3,
+      }),
+    ).toEqual({
+      id: 7,
+      path: "src/a.ts",
+      line: 12,
+      side: "LEFT",
+      body: "why?",
+      author: "octocat",
+      createdAt: "2026-08-01T00:00:00Z",
+      inReplyTo: 3,
+      outdated: false,
+    });
+  });
+
+  it("marks a null-line comment as outdated", () => {
+    const mapped = mapReviewComment({ id: 1, path: "a.ts", line: null, body: "x" });
+    expect(mapped.outdated).toBe(true);
+    expect(mapped.line).toBeNull();
+  });
+});
+
+describe("importAnchor", () => {
+  it("prefers the current line and falls back to the original", () => {
+    expect(importAnchor({ line: 5, original_line: 3, side: "RIGHT" })).toEqual({
+      line: 5,
+      side: "RIGHT",
+    });
+    expect(importAnchor({ line: null, original_line: 3, side: "LEFT" })).toEqual({
+      line: 3,
+      side: "LEFT",
+    });
+  });
+
+  it("returns null when no line survives to anchor on", () => {
+    expect(importAnchor({ line: null, original_line: null })).toBeNull();
   });
 });
 
